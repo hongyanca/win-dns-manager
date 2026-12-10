@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"net"
 	"net/http"
 	"net/netip"
@@ -14,6 +15,7 @@ import (
 
 	"dns-splitter/asset"
 	"github.com/egoist/mygo"
+	"github.com/egoist/mygo/style"
 	"github.com/egoist/mygo/ui"
 )
 
@@ -27,6 +29,9 @@ var moonIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" v
 var sunIcon = ui.MustParseSVG([]byte(`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.42 1.42M17.65 17.65l1.42 1.42M2 12h2M20 12h2M4.93 19.07l1.42-1.42M17.65 6.35l1.42-1.42"/></svg>`))
 
 type app struct {
+	revision                           *ui.Signal[int]
+	editOpen                           *ui.Signal[bool]
+	nrptOpen                           *ui.Signal[bool]
 	rules                              []rule
 	search, fallback, fallbackProtocol string
 	automatic                          bool
@@ -109,6 +114,7 @@ func (a *app) runOperation(apply bool) {
 			err = flushDNS()
 		}
 		a.window.Update(func() {
+			defer a.notify()
 			if a.closed {
 				return
 			}
@@ -160,6 +166,7 @@ func (a *app) reconcileConditions() {
 			}
 		}
 		a.window.Update(func() {
+			defer a.notify()
 			if a.closed {
 				return
 			}
@@ -196,6 +203,7 @@ func (a *app) showNRPTRules() {
 	go func() {
 		output, err := readNRPTRules()
 		a.window.Update(func() {
+			defer a.notify()
 			if a.closed {
 				return
 			}
@@ -266,6 +274,7 @@ func (a *app) refreshPublicIP() {
 	go func() {
 		ip, err := lookupPublicIPv4(&http.Client{Timeout: 8 * time.Second}, fallbackHTTPClient("1.1.1.1:53"), "https://api.ipify.org")
 		a.window.Update(func() {
+			defer a.notify()
 			if a.closed {
 				return
 			}
@@ -311,6 +320,8 @@ func (a *app) saveRule() {
 	}
 	names, _ := parseDomains(a.draft.domain)
 	a.draft.domain = strings.Join(names, ", ")
+	resolvers, _ := parseResolvers(a.draft.resolver)
+	a.draft.resolver = strings.Join(resolvers, ", ")
 	if a.editIndex >= 0 {
 		a.rules[a.editIndex] = a.draft
 		a.selected = a.editIndex
@@ -320,220 +331,230 @@ func (a *app) saveRule() {
 	}
 	a.editing = false
 }
-func (a *app) view(c *ui.Context) {
-	t := c.Theme()
-	if !a.nextIPCheck.IsZero() && !a.closed {
-		c.After(time.Second)
+func (a *app) notify() {
+	if a.revision != nil {
+		a.revision.Update(func(v int) int { return v + 1 })
 	}
-	background, panel := ui.Hex("#f5f6f8"), ui.Hex("#ffffff")
-	if t.Dark {
-		background, panel = ui.Hex("#18181b"), ui.Hex("#242428")
+	if a.nrptOpen != nil && a.showNRPT {
+		a.showNRPT = false
+		a.nrptOpen.Set(true)
 	}
-	ui.Column(c).Fill().Background(background).Children(func() {
-		ui.Scroll(c).Grow(1).Padding(28, 36).Gap(20).Children(func() {
-			ui.Row(c).AlignItems(ui.Center).Children(func() {
-				ui.Text(c, "Conditional DNS Manager").FontSize(27).Bold().Grow(1)
-				icon, label, target := moonIcon, "Switch to dark theme", mygo.ThemeDark
-				if t.Dark {
-					icon, label, target = sunIcon, "Switch to light theme", mygo.ThemeLight
-				}
-				if ui.ButtonBase(c).Size(32, 32).Center().Label(label).Tooltip(label).Children(func() { ui.Icon(c, icon).FontSize(20) }).Clicked() {
-					mygo.Theme.SetSource(target)
-					if err := saveTheme(string(target)); err != nil {
-						a.operationStatus = "Could not save theme: " + err.Error()
-					}
-					c.Invalidate()
-				}
-			})
-			section(c, "NETWORK STATUS & FALLBACK")
-			ui.Row(c).Gap(14).AlignItems(ui.Stretch).Children(func() {
-				card(c, func() {
-					ui.Row(c).Gap(8).AlignItems(ui.Center).Children(func() {
-						title := "Current public IPv4"
-						if a.checkingIP {
-							title = "Checking public IPv4"
-						}
-						ui.Text(c, title).Bold()
-						button := ui.ButtonBase(c).Label("Refresh public IPv4").Tooltip("Refresh public IPv4").Width(32).Height(32).Center().Radius(4).Disabled(a.checkingIP).Children(func() { ui.Text(c, "↻").FontSize(20) })
-						if button.Clicked() {
-							a.refreshPublicIP()
-						}
-					})
-					ip := a.publicIP
-					if ip == "" {
-						ip = "Not checked"
-					}
-					ui.Text(c, ip).FontSize(22).Bold()
-					last := "Last checked: Never"
-					if !a.lastIPCheck.IsZero() {
-						last = "Last checked: " + a.lastIPCheck.Format("3:04:05 PM")
-					}
-					if !a.nextIPCheck.IsZero() {
-						remaining := time.Until(a.nextIPCheck)
-						seconds := int((remaining + time.Second - 1) / time.Second)
-						if seconds < 0 {
-							seconds = 0
-						}
-						last += fmt.Sprintf("  ·  Next check: in %ds", seconds)
-					}
-					ui.Text(c, last).FontSize(12).TextColor(t.TextMuted)
-					if a.publicIPStatus != "" {
-						ui.Text(c, a.publicIPStatus).FontSize(12).TextColor(t.TextMuted)
-					}
-				})
-				card(c, func() {
-					ui.Text(c, "Default DNS resolver").Bold()
-					ui.Text(c, "Managed by Windows").FontSize(20).Bold()
-					ui.Text(c, "Unmatched domains use your network's DNS settings.").FontSize(12).TextColor(t.TextMuted)
-				})
-			})
-			section(c, "CONDITIONAL DOMAIN ROUTING")
-			ui.Column(c).Background(panel).Border(1, t.Border).Radius(8).Padding(16).Gap(12).Children(func() {
-				ui.Row(c).Gap(12).Children(func() {
-					ui.TextInput(c, &a.search).Placeholder("Search domains...").Label("Search domains").Grow(1)
-					if ui.PrimaryButton(c, "+ Add rule").Disabled(a.operationBusy).Clicked() {
-						a.openEditor(-1)
-					}
-				})
-				ui.Row(c).Gap(12).Padding(8, 0).Children(func() {
-					ui.Text(c, "DOMAIN / SUFFIX").FontSize(11).Bold().Width(0).Grow(1)
-					ui.Text(c, "TARGET RESOLVER").FontSize(11).Bold().Width(120)
-					ui.Text(c, "PUBLIC IP").FontSize(11).Bold().Width(120)
-					ui.Text(c, "PROTOCOL").FontSize(11).Bold().Width(65)
-					ui.Text(c, "ACTIVE").FontSize(11).Bold().Width(71)
-				})
-				count := 0
-				deleteIndex := -1
-				for i := range a.rules {
-					r := &a.rules[i]
-					if !strings.Contains(strings.ToLower(r.domain), strings.ToLower(strings.TrimSpace(a.search))) {
-						continue
-					}
-					count++
-					idx := i
-					ui.Row(c.Key(fmt.Sprintf("rule-%d", i))).Gap(12).Padding(8, 0).AlignItems(ui.Center).Children(func() {
-						ui.Row(c).Width(0).Grow(1).MinWidth(0).Height(32).Background(t.Surface).Border(1, t.Border).Radius(6).AlignItems(ui.Center).Children(func() {
-							label := r.domain
-							if a.selected == idx {
-								label = "●  " + label
+}
+func (a *app) view() {
+	c := ui.Current()
+	countdownTick := ui.NewSignal(c.Now())
+	var cancelTick func()
+	var tick func()
+	tick = func() {
+		countdownTick.Set(c.Now())
+		cancelTick = c.After(time.Second, tick)
+	}
+	cancelTick = c.After(time.Second, tick)
+	ui.OnCleanup(func() { cancelTick() })
+	a.revision = ui.NewSignal(0)
+	a.editOpen = ui.NewSignal(false)
+	a.nrptOpen = ui.NewSignal(false)
+	search := ui.NewSignal("")
+	openEditor := func(i int) { a.openEditor(i); a.editOpen.Set(true) }
+	busy := func() bool { a.revision.Get(); return a.operationBusy }
+	const resolverWidth, publicIPWidth, protocolWidth, actionsWidth = 175, 120, 65, 114
+	const outerVerticalPadding = 22
+	header := style.Of(style.FontSize(11), style.FontWeight(style.Bold), style.TextColor(style.Palette.TextMuted))
+	var content, footer ui.Element
+	ui.Column().Style(style.Width(style.Fill), style.Height(style.Fill), style.Background(style.Palette.Background)).Children(func() {
+		ui.ScrollView().Style(style.Shrink(1), style.MinHeight(0)).Children(func() {
+			content = ui.Column().Style(style.Padding(outerVerticalPadding, 26, 10), style.Gap(14))
+			content.Children(func() {
+				ui.Row().Style(style.Align(style.Center), style.Gap(12)).Children(func() {
+					ui.Text("Conditional DNS Manager").Style(style.FontSize(27), style.FontWeight(style.Bold), style.Grow(1))
+					ui.ButtonBase().Label("Toggle theme").Tooltip("Toggle theme").Style(style.Width(36), style.Height(36), style.Align(style.Center), style.Justify(style.Center)).Children(func() {
+						ui.DynamicOn(func() bool { return ui.Current().Theme().Dark }, func(dark bool) {
+							icon := moonIcon
+							if dark {
+								icon = sunIcon
 							}
-							tip := r.domain + " — applies on any public IPv4"
-							if r.publicIP != "" {
-								tip = r.domain + " — public IPv4 condition: " + r.publicIP
-							}
-							button := ui.ButtonBase(c).Grow(1).MinWidth(0).Height(30).Center().Label(label).Tooltip(tip).Disabled(a.operationBusy).Children(func() { ui.Text(c, label).SingleLine().Ellipsis("…").Shrink(1).MinWidth(0) })
-							if button.DoubleClicked() {
-								a.selected = idx
-								a.openEditor(idx)
-							} else if button.Clicked() {
-								a.selected = idx
-							}
-							if ui.ButtonBase(c).Size(30, 30).Center().Label("Edit " + r.domain).Tooltip("Edit rule").Disabled(a.operationBusy).Children(func() { ui.Text(c, "✎").FontSize(16) }).Clicked() {
-								a.selected = idx
-								a.openEditor(idx)
-							}
+							ui.Icon(icon).Style(style.FontSize(20))
 						})
-						ui.Text(c, r.resolver).Width(120).SingleLine().Ellipsis("…")
-						condition := r.publicIP
-						if condition == "" {
-							condition = "Any"
+					}).OnClick(func() {
+						target := mygo.ThemeDark
+						if ui.Current().Theme().Dark {
+							target = mygo.ThemeLight
 						}
-						ui.Text(c, condition).Width(120).SingleLine().Ellipsis("…")
-						ui.Text(c, r.protocol).Width(65)
-						ui.Row(c).Width(71).Gap(6).AlignItems(ui.Center).Children(func() {
-							mismatch := conditionMismatch(r.publicIP, a.publicIP, a.publicIPKnown)
-							value := &r.active
-							off := false
-							label := "Active: " + r.domain
-							if mismatch {
-								value = &off
-								label += " (public IPv4 does not match)"
+						mygo.Theme.SetSource(target)
+						if err := saveTheme(string(target)); err != nil {
+							a.operationStatus = err.Error()
+						}
+						a.notify()
+					})
+				})
+				section("NETWORK STATUS & FALLBACK")
+				ui.Row().Style(style.Gap(14), style.Align(style.Stretch)).Children(func() {
+					card(func() {
+						ui.Row().Style(style.Align(style.Center), style.Gap(8)).Children(func() {
+							ui.Text("Current public IPv4").Style(style.FontWeight(style.Bold), style.Grow(1))
+							ui.Button("Refresh").Disabled(func() bool { a.revision.Get(); return a.checkingIP }).OnClick(func() { a.refreshPublicIP(); a.notify() })
+						})
+						ui.Text(func() string {
+							a.revision.Get()
+							if a.publicIP == "" {
+								return "Not checked"
 							}
-							switchControl := ui.Switch(c, value).Label(label).Width(35).Disabled(a.operationBusy || mismatch)
-							if mismatch {
-								switchControl.Tooltip("Current public IPv4 does not match this rule")
+							return a.publicIP
+						}).Style(style.FontSize(22), style.FontWeight(style.Bold))
+						ui.Text(func() string {
+							a.revision.Get()
+							countdownTick.Get()
+							last := "Last checked: Never"
+							if !a.lastIPCheck.IsZero() {
+								last = "Last checked: " + a.lastIPCheck.Format("3:04:05 PM")
 							}
-							if switchControl.Changed() {
-								a.persistRules()
+							if !a.nextIPCheck.IsZero() {
+								seconds := max(0, int(math.Ceil(a.nextIPCheck.Sub(c.Now()).Seconds())))
+								last += fmt.Sprintf("  ·  Next check: in %ds", seconds)
 							}
-							if ui.ButtonBase(c).Size(30, 30).Center().Label("Delete " + r.domain).Tooltip("Delete rule").Disabled(a.operationBusy).Children(func() { ui.Icon(c, deleteIcon).FontSize(16) }).Clicked() {
-								deleteIndex = idx
-							}
+							return last
+						}).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted))
+						ui.Show(func() bool { a.revision.Get(); return a.publicIPStatus != "" }, func() {
+							ui.Text(func() string { a.revision.Get(); return a.publicIPStatus }).Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted))
 						})
 					})
-				}
-				if deleteIndex >= 0 {
-					a.rules = append(a.rules[:deleteIndex], a.rules[deleteIndex+1:]...)
-					if a.selected == deleteIndex {
-						a.selected = -1
-					} else if a.selected > deleteIndex {
-						a.selected--
-					}
-					a.persistRules()
-				}
-				if count == 0 {
-					ui.Text(c, "No rules to show. Add a rule to get started.").TextColor(t.TextMuted).Padding(16, 4)
-				}
-				ui.Row(c).Gap(8).Children(func() {
-					ui.Text(c, fmt.Sprintf("%d rules", len(a.rules))).Grow(1).TextColor(t.TextMuted)
+					card(func() {
+						ui.Text("Default DNS resolver").Style(style.FontWeight(style.Bold))
+						ui.Text("Managed by Windows").Style(style.FontSize(20), style.FontWeight(style.Bold))
+						ui.Text("Unmatched domains use your network's DNS settings.").Style(style.FontSize(12), style.TextColor(style.Palette.TextMuted))
+					})
+				})
+				section("CONDITIONAL DOMAIN ROUTING")
+				ui.Column().Style(style.BorderWidth(1), style.BorderColor(style.Palette.Border), style.Padding(12), style.Gap(10), style.Radius(8)).Children(func() {
+					ui.Row().Style(style.Gap(12)).Children(func() {
+						ui.TextInput(search).Placeholder("Search domains...").Label("Search domains").Style(style.Grow(1))
+						ui.PrimaryButton("+ Add rule").Disabled(busy).OnClick(func() { openEditor(-1) })
+					})
+					ui.Row().Style(style.Gap(12)).Children(func() {
+						ui.Text("DOMAIN / SUFFIX").Style(header, style.Width(0), style.Grow(1))
+						ui.Text("TARGET RESOLVER").Style(header, style.Width(resolverWidth))
+						ui.Text("PUBLIC IP").Style(header, style.Width(publicIPWidth))
+						ui.Text("PROTOCOL").Style(header, style.Width(protocolWidth))
+						ui.Text("ACTIVE").Style(header, style.Width(actionsWidth))
+					})
+					ui.Dynamic(func() {
+						a.revision.Get()
+						query := strings.ToLower(strings.TrimSpace(search.Get()))
+						count := 0
+						for i := range a.rules {
+							r := a.rules[i]
+							idx := i
+							if !strings.Contains(strings.ToLower(r.domain), query) {
+								continue
+							}
+							count++
+							ui.Row().Style(style.Gap(12), style.Align(style.Center)).Children(func() {
+								ui.ButtonBase().Label(r.domain).Tooltip("Edit "+r.domain).Style(style.Width(0), style.Grow(1), style.MinWidth(0), style.MinHeight(32), style.Justify(style.Center)).Children(func() {
+									ui.Text(r.domain).Style(style.SingleLine(true), style.Ellipsis("…"))
+								}).Disabled(a.operationBusy).OnClick(func() { a.selected = idx; openEditor(idx) })
+								ui.Text(r.resolver).Tooltip(r.resolver).Style(style.Width(resolverWidth), style.SingleLine(true), style.Ellipsis("…"))
+								condition := r.publicIP
+								if condition == "" {
+									condition = "Any"
+								}
+								ui.Text(condition).Tooltip(condition).Style(style.Width(publicIPWidth), style.SingleLine(true), style.Ellipsis("…"))
+								ui.Text(r.protocol).Style(style.Width(protocolWidth))
+								mismatch := conditionMismatch(r.publicIP, a.publicIP, a.publicIPKnown)
+								active := ui.NewSignal(r.active && !mismatch)
+								ui.Row().Style(style.Width(actionsWidth), style.Gap(6), style.Align(style.Center), style.Justify(style.SpaceBetween)).Children(func() {
+									ui.Switch(active, "").Label("Active: " + r.domain).Disabled(a.operationBusy || mismatch).OnChange(func() { a.rules[idx].active = active.Peek(); a.persistRules(); a.notify() })
+									ui.Button("Delete").Disabled(a.operationBusy).OnClick(func() {
+										a.rules = append(a.rules[:idx], a.rules[idx+1:]...)
+										if a.selected == idx {
+											a.selected = -1
+										} else if a.selected > idx {
+											a.selected--
+										}
+										a.persistRules()
+										a.notify()
+									})
+								})
+							})
+						}
+						if count == 0 {
+							message := "No rules yet. Add a rule to get started."
+							if query != "" {
+								message = "No rules match your search."
+							}
+							ui.Text(message).Style(style.TextColor(style.Palette.TextMuted))
+						}
+					})
 				})
 			})
 		})
-		ui.Row(c).Background(panel).Border(1, t.Border).Padding(14, 36).Gap(10).AlignItems(ui.Center).Children(func() {
-			ui.Text(c, a.operationStatus).Grow(1).TextColor(t.TextMuted)
-			if ui.Button(c, "Flush DNS cache").Disabled(a.operationBusy).Clicked() {
-				a.runOperation(false)
-			}
-			if ui.Button(c, "View NRPT rules").Disabled(a.operationBusy).Clicked() {
-				a.showNRPTRules()
-			}
-			if ui.PrimaryButton(c, "Apply").Disabled(a.operationBusy).Clicked() {
-				a.runOperation(true)
-			}
+		footer = ui.Row().Style(style.Padding(10, 26, outerVerticalPadding), style.Gap(10), style.Align(style.Center), style.NoShrink(true))
+		footer.Children(func() {
+			ui.Text(func() string { a.revision.Get(); return a.operationStatus }).Style(style.Grow(1), style.TextColor(style.Palette.TextMuted))
+			ui.Button("Flush DNS cache").Disabled(busy).OnClick(func() { a.runOperation(false); a.notify() })
+			ui.Button("View NRPT rules").Disabled(busy).OnClick(func() { a.showNRPTRules(); a.notify() })
+			ui.PrimaryButton("Apply").Disabled(busy).OnClick(func() { a.runOperation(true); a.notify() })
 		})
 	})
-	ui.Modal(c, &a.editing, func() {
-		ui.Column(c).Width(440).Gap(12).Children(func() {
+	contentSize, footerSize := content.Size(), footer.Size()
+	ui.Watch(func() int {
+		return int(math.Ceil(float64((contentSize.Get().Height + footerSize.Get().Height) * c.Zoom())))
+	}, func(height, _ int) {
+		if height > 0 && a.window != nil {
+			c.Post(func() { a.fitWindowHeight(height) })
+		}
+	})
+	ui.Dialog(a.editOpen, func(panel ui.Element) {
+		domain := ui.NewSignal(a.draft.domain)
+		resolver := ui.NewSignal(a.draft.resolver)
+		publicIP := ui.NewSignal(a.draft.publicIP)
+		active := ui.NewSignal(a.draft.active)
+		problem := ui.NewSignal("")
+		ui.Column().Style(style.Width(440), style.Gap(12)).Children(func() {
 			title := "Add conditional DNS rule"
 			if a.editIndex >= 0 {
 				title = "Edit conditional DNS rule"
 			}
-			ui.Text(c, title).FontSize(21).Bold()
-			ui.Field(c, "Domain suffixes", func() { ui.TextInput(c, &a.draft.domain).Placeholder("example.local, example.com") })
-			ui.Text(c, "Separate domains with commas or spaces.").FontSize(12).TextColor(t.TextMuted)
-			ui.Field(c, "Target resolver IP", func() { ui.TextInput(c, &a.draft.resolver).Placeholder("10.0.0.53") })
-			ui.Field(c, "Public IPv4 condition (optional)", func() { ui.TextInput(c, &a.draft.publicIP).Placeholder("12.34.56.78 or 142.110.0.0/16") })
-			ui.Text(c, "Leave blank to apply on any network.").FontSize(12).TextColor(t.TextMuted)
-			ui.Text(c, "NRPT uses the Windows DNS client; custom ports and per-rule DoH/DoT are not supported.").FontSize(12).TextColor(t.TextMuted)
-			ui.Checkbox(c, &a.draft.active, "Rule active")
-			if a.errorText != "" {
-				ui.Text(c, a.errorText).TextColor(t.Danger)
-			}
-			ui.Row(c).Gap(8).Children(func() {
-				ui.Text(c, "").Grow(1)
-				if ui.Button(c, "Cancel").Clicked() {
-					a.editing = false
-				}
-				if ui.PrimaryButton(c, "Save rule").Clicked() {
+			ui.Text(title).Style(style.FontSize(21), style.FontWeight(style.Bold))
+			ui.Field("Domain suffixes", func() { ui.TextInput(domain).Placeholder("example.local, example.com") })
+			ui.Text("Separate domains with commas or spaces.").Style(style.FontSize(12))
+			ui.Field("Target resolver IPs", func() { ui.TextInput(resolver).Placeholder("10.0.0.53, 10.0.0.54") })
+			ui.Text("Separate resolver IPs with commas or spaces.").Style(style.FontSize(12))
+			ui.Field("Public IPv4 condition (optional)", func() { ui.TextInput(publicIP).Placeholder("12.34.56.78 or 142.110.0.0/16") })
+			ui.Text("Leave blank to apply on any network.").Style(style.FontSize(12))
+			ui.Text("NRPT uses the Windows DNS client; custom ports and per-rule DoH/DoT are not supported.").Style(style.FontSize(12))
+			ui.Checkbox(active, "Rule active")
+			ui.Text(problem).Style(style.TextColor(style.Palette.Danger))
+			ui.Row().Style(style.Gap(8)).Children(func() {
+				ui.Text("").Style(style.Grow(1))
+				ui.Button("Cancel").OnClick(func() { a.editing = false; a.editOpen.Set(false) })
+				ui.PrimaryButton("Save rule").OnClick(func() {
+					a.draft.domain = domain.Peek()
+					a.draft.resolver = resolver.Peek()
+					a.draft.publicIP = publicIP.Peek()
+					a.draft.active = active.Peek()
 					a.saveRule()
+					problem.Set(a.errorText)
 					if !a.editing {
 						a.persistRules()
+						a.editOpen.Set(false)
+						a.notify()
 					}
-				}
+				})
 			})
 		})
 	})
-	ui.Modal(c, &a.showNRPT, func() {
-		ui.Column(c).Width(600).Gap(12).Children(func() {
-			ui.Text(c, "Windows NRPT rules").FontSize(21).Bold()
-			ui.Text(c, "Output of Get-DnsClientNrptRule").FontSize(12).TextColor(t.TextMuted)
-			ui.ScrollBoth(c).Height(320).Border(1, t.Border).Radius(6).Padding(12).Children(func() { ui.Text(c, a.nrptOutput).Font("monospace") })
-			ui.Row(c).Justify(ui.End).Children(func() {
-				if ui.Button(c, "Close").Clicked() {
-					a.showNRPT = false
-				}
-			})
+	ui.Dialog(a.nrptOpen, func(panel ui.Element) {
+		size := c.Size()
+		panel.Label("Windows NRPT rules dialog").Style(style.MinWidth(0), style.MaxWidth(640), style.Width(func() float32 {
+			return min(640, size.Get().Width-48)
+		}))
+		ui.Text("Windows NRPT rules").Style(style.FontSize(21), style.FontWeight(style.Bold))
+		ui.ScrollView().Label("NRPT rule output").Style(style.Overflow(style.ScrollBoth), style.Width(style.Fill), style.MinWidth(0), style.MaxHeight(func() float32 {
+			return max(80, size.Get().Height-160)
+		})).Children(func() {
+			ui.Text(a.nrptOutput).Style(style.Font("monospace"))
 		})
+		ui.Button("Close").Style(style.AlignSelf(style.End)).OnClick(func() { a.nrptOpen.Set(false) })
 	})
 }
 
@@ -545,6 +566,7 @@ func (a *app) scheduleIPRefresh() {
 	a.nextIPCheck = deadline
 	a.refreshTimer = time.AfterFunc(time.Until(deadline), func() {
 		a.window.Update(func() {
+			defer a.notify()
 			if !a.closed && a.nextIPCheck == deadline {
 				if a.checkingIP {
 					a.scheduleIPRefresh()
@@ -555,17 +577,30 @@ func (a *app) scheduleIPRefresh() {
 		})
 	})
 }
-func section(c *ui.Context, s string) {
-	ui.Text(c, s).FontSize(14).Bold().TextColor(c.Theme().TextMuted)
+func section(s string) {
+	ui.Text(s).Style(style.FontSize(14), style.FontWeight(style.Bold), style.TextColor(style.Palette.TextMuted))
 }
-func card(c *ui.Context, fn func()) {
-	t := c.Theme()
-	panel := ui.Hex("#ffffff")
-	if t.Dark {
-		panel = ui.Hex("#242428")
+func card(fn func()) {
+	panel := style.LightDark(style.Hex("#ffffff"), style.Hex("#242428"))
+	ui.Column().Style(style.Grow(1), style.MinWidth(0), style.Background(panel), style.BorderWidth(1), style.BorderColor(style.Palette.Border), style.Radius(8), style.Padding(18), style.Gap(10)).Children(fn)
+}
+
+func (a *app) fitWindowHeight(contentHeight int) {
+	w := a.window
+	if a.closed || w.IsMaximized() || w.IsMinimized() {
+		return
 	}
-	ui.Column(c).Grow(1).MinWidth(0).Background(panel).Border(1, t.Border).Radius(8).Padding(18).Gap(10).Children(fn)
+	bounds := w.Bounds()
+	_, currentContentHeight := w.ContentSize()
+	frameHeight := max(0, bounds.Height-currentContentHeight)
+	workArea := mygo.Screen.DisplayMatching(bounds).WorkArea
+	available := workArea.Y + workArea.Height - max(workArea.Y, bounds.Y)
+	height := max(500, min(contentHeight+frameHeight, available))
+	if height != bounds.Height {
+		w.SetSize(bounds.Width, height)
+	}
 }
+
 func main() {
 	a := newApp()
 	mygo.App.WhenReady(func() {

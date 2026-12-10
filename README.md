@@ -20,7 +20,7 @@ This command builds the executable directly; it does not create an installer or 
 
 ## Install for the current user
 
-After building, run these commands from the project directory in PowerShell:
+Install `DNSManager.exe` under `%LOCALAPPDATA%\Programs\win-dns-manger` (`AppData\Local\Programs\win-dns-manger` in your user profile). After building, open PowerShell in the project directory and run:
 
 ```powershell
 $installDir = Join-Path $env:LOCALAPPDATA 'Programs\win-dns-manger'
@@ -28,7 +28,13 @@ New-Item -ItemType Directory -Path $installDir -Force | Out-Null
 Copy-Item -LiteralPath 'build\windows-amd64\DNSManager.exe' -Destination $installDir -Force
 ```
 
-Launch `DNSManager.exe` from that folder. Rebuild and repeat the copy to update it.
+To launch the installed app from PowerShell, run:
+
+```powershell
+& (Join-Path $env:LOCALAPPDATA 'Programs\win-dns-manger\DNSManager.exe')
+```
+
+Installation does not require administrator access. To update, quit the running app, rebuild it, and repeat the copy. Applying NRPT rules still requires administrator approval.
 
 ## Run
 
@@ -42,7 +48,7 @@ Minimizing the window keeps the app running in the Windows notification area. Cl
 
 ## Rules
 
-Add domain suffixes such as `example.com` (or `*.example.com`) and specify a DNS server IP address. Enter multiple suffixes separated by commas or spaces to give them one shared resolver and public IP condition. Both spellings create the same suffix policy. Double-click a domain to edit it. Edits are saved to `%APPDATA%\DNSManager\rules.json`; settings from the previous `ConditionalDNSManager` folder are migrated on first launch. NRPT is configured through Windows' DnsClient PowerShell cmdlets. Apply replaces only rules bearing this app's ownership marker and flushes the DNS cache. Changes take effect in Windows when Apply is selected. Clear the list and apply to remove all app-owned rules. Windows retains the policies after the app closes or the computer restarts.
+Add domain suffixes such as `example.com` (or `*.example.com`) and specify one or more DNS server IP addresses. Separate multiple suffixes and resolver IPs with commas or spaces; each rule shares the same resolvers and public IP condition. Both spellings create the same suffix policy. Double-click a domain to edit it. Edits are saved to `%APPDATA%\DNSManager\rules.json`; settings from the previous `ConditionalDNSManager` folder are migrated on first launch. NRPT is configured through Windows' DnsClient PowerShell cmdlets. Apply replaces only rules bearing this app's ownership marker and flushes the DNS cache. Changes take effect in Windows when Apply is selected. Clear the list and apply to remove all app-owned rules. Windows retains the policies after the app closes or the computer restarts.
 
 Unmatched names use the DNS settings configured by Windows. NRPT rules work for applications using the Windows DNS client; applications with their own resolver, including `nslookup` and some browser DNS-over-HTTPS configurations, can bypass them. Use `Resolve-DnsName` to check behavior through the Windows DNS client. Windows policy configured by Group Policy can override local NRPT; the app refuses to apply nonempty rules when it detects the Group Policy NRPT registry key. Other local rules are left untouched, and the app rejects duplicate namespaces.
 

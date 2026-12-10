@@ -11,8 +11,79 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/egoist/mygo/ui"
 	"golang.org/x/net/dns/dnsmessage"
 )
+
+func TestRuleEditorUI(t *testing.T) {
+	t.Setenv("APPDATA", t.TempDir())
+	a := &app{selected: -1}
+	tt := ui.NewTester(a.view, 1100, 800)
+	if err := tt.Click("+ Add rule"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("Add conditional DNS rule") {
+		t.Fatalf("editor not opened: %v", tt.Texts())
+	}
+	if err := tt.Click("Save rule"); err != nil {
+		t.Fatal(err)
+	}
+	if !tt.HasText("enter at least one") {
+		t.Fatalf("validation not shown: %v", tt.Texts())
+	}
+	if err := tt.Click("Cancel"); err != nil {
+		t.Fatal(err)
+	}
+	if tt.HasText("Add conditional DNS rule") {
+		t.Fatal("editor did not close")
+	}
+}
+
+func TestRuleTableAlignment(t *testing.T) {
+	a := &app{rules: []rule{{domain: "example.com", resolver: "192.0.2.1, 192.0.2.2", publicIP: "198.51.100.0/24", protocol: "UDP", active: true}}}
+	view := ui.NewTester(a.view, 1020, 625)
+	for _, width := range []int{1020, 680} {
+		view.Resize(float32(width), 625)
+		for _, pair := range [][2]string{{"TARGET RESOLVER", a.rules[0].resolver}, {"PUBLIC IP", a.rules[0].publicIP}, {"PROTOCOL", "UDP"}, {"+ Add rule", "Delete"}} {
+			first, foundFirst := view.Find(pair[0])
+			second, foundSecond := view.Find(pair[1])
+			if !foundFirst || !foundSecond {
+				t.Fatalf("at width %d: missing table elements %q", width, pair)
+			}
+			if pair[0] == "+ Add rule" {
+				if first.X+first.W != second.X+second.W {
+					t.Errorf("at width %d: action buttons do not share the right edge: %v, %v", width, first, second)
+				}
+			} else if first.X != second.X {
+				t.Errorf("at width %d: column %q is misaligned: %v, %v", width, pair[0], first, second)
+			}
+		}
+	}
+}
+
+func TestNRPTDialogContainsOutputAndCloseButton(t *testing.T) {
+	a := &app{nrptOutput: strings.Repeat("Namespace : "+strings.Repeat("long.example.com, ", 20)+"\n", 30)}
+	view := ui.NewTester(func() {
+		a.view()
+		a.nrptOpen.Set(true)
+	}, 680, 470)
+	panel, found := view.Find("Windows NRPT rules dialog")
+	if !found || panel.X < 0 || panel.Y < 0 || panel.X+panel.W > 680 || panel.Y+panel.H > 470 {
+		t.Fatalf("dialog does not fit in the window: %v", panel)
+	}
+	for _, label := range []string{"NRPT rule output", "Close"} {
+		box, found := view.Find(label)
+		if !found || box.X < panel.X || box.Y < panel.Y || box.X+box.W > panel.X+panel.W || box.Y+box.H > panel.Y+panel.H {
+			t.Errorf("%q is outside dialog: %v (dialog %v)", label, box, panel)
+		}
+	}
+	if err := view.Click("Close"); err != nil {
+		t.Fatal(err)
+	}
+	if a.nrptOpen.Peek() {
+		t.Fatal("Close did not dismiss the dialog")
+	}
+}
 
 type failingTransport struct{}
 
@@ -156,6 +227,33 @@ func TestMultipleDomains(t *testing.T) {
 	var legacy policyRule
 	if err := json.Unmarshal([]byte(`{"namespace":".example.com","resolver":"10.0.0.53"}`), &legacy); err != nil || !slices.Equal(legacy.Namespace, []string{".example.com"}) {
 		t.Fatalf("legacy applied policy = %#v, %v", legacy, err)
+	}
+}
+
+func TestMultipleResolvers(t *testing.T) {
+	r := rule{domain: "example.com", resolver: "10.0.0.53, 10.0.0.54 2001:0db8::53", protocol: "UDP", active: true}
+	p, err := makePolicies([]rule{r})
+	if err != nil || len(p) != 1 || p[0].Resolver != "10.0.0.53, 10.0.0.54, 2001:db8::53" {
+		t.Fatalf("policies = %#v, %v", p, err)
+	}
+	for _, input := range []string{"", ", ", "10.0.0.53 invalid", "10.0.0.53, 1.1.1.1:53", "fe80::1%12"} {
+		r.resolver = input
+		if _, err := makePolicies([]rule{r}); err == nil {
+			t.Fatalf("accepted resolver list %q", input)
+		}
+	}
+}
+
+func TestApplyPassesMultipleResolvers(t *testing.T) {
+	script := `function Get-DnsClientNrptRule { @() }
+function Add-DnsClientNrptRule { param([string[]]$Namespace, [string[]]$NameServers, $Comment, $DisplayName, [switch]$PassThru) [Console]::Out.Write(($NameServers -join '|')) }
+function Clear-DnsClientCache { }
+$policyJSON = '[{"namespace":[".example.com"],"resolver":"10.0.0.53, 2001:db8::53"}]'` + "\n" + applyScript
+	// The administrator check is unrelated to argument conversion in this test.
+	script = strings.Replace(script, "if (-not $principal.IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { throw 'Run Conditional DNS Manager as administrator to apply NRPT rules.' }", "", 1)
+	output, err := runPowerShellOutput(script, nil)
+	if err != nil || output != "10.0.0.53|2001:db8::53" {
+		t.Fatalf("NameServers = %q, %v", output, err)
 	}
 }
 
