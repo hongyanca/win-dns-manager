@@ -70,6 +70,22 @@ func parseDomains(input string) ([]string, error) {
 	return names, nil
 }
 
+func parseResolvers(input string) ([]string, error) {
+	parts := strings.FieldsFunc(input, func(r rune) bool { return r == ',' || unicode.IsSpace(r) })
+	if len(parts) == 0 {
+		return nil, fmt.Errorf("enter at least one resolver IP address")
+	}
+	resolvers := make([]string, 0, len(parts))
+	for _, part := range parts {
+		ip, err := netip.ParseAddr(part)
+		if err != nil || ip.Zone() != "" {
+			return nil, fmt.Errorf("resolver %q must be an IP address without a port", part)
+		}
+		resolvers = append(resolvers, ip.String())
+	}
+	return resolvers, nil
+}
+
 func makePolicies(rules []rule) ([]policyRule, error) {
 	result := make([]policyRule, 0, len(rules))
 	seen := map[string][]netip.Prefix{}
@@ -84,9 +100,9 @@ func makePolicies(rules []rule) ([]policyRule, error) {
 		if r.protocol != "UDP" {
 			return nil, fmt.Errorf("%s: NRPT supports only the UDP setting in this app", r.domain)
 		}
-		ip, err := netip.ParseAddr(strings.TrimSpace(r.resolver))
-		if err != nil || ip.Zone() != "" {
-			return nil, fmt.Errorf("%s: resolver must be an IP address without a port", r.domain)
+		resolvers, err := parseResolvers(r.resolver)
+		if err != nil {
+			return nil, fmt.Errorf("%s: %w", r.domain, err)
 		}
 		names, err := parseDomains(r.domain)
 		if err != nil {
@@ -103,7 +119,7 @@ func makePolicies(rules []rule) ([]policyRule, error) {
 			seen[name] = append(seen[name], condition)
 			namespaces = append(namespaces, name)
 		}
-		result = append(result, policyRule{namespaces, ip.String()})
+		result = append(result, policyRule{namespaces, strings.Join(resolvers, ", ")})
 	}
 	return result, nil
 }
@@ -178,7 +194,7 @@ $created = @()
 $removed = @()
 try {
  foreach ($old in $owned) { Remove-DnsClientNrptRule -Name $old.Name -Force -ErrorAction Stop; $removed += $old }
- foreach ($r in $desired) { $created += Add-DnsClientNrptRule -Namespace ([string[]]$r.namespace) -NameServers $r.resolver -Comment $marker -DisplayName 'Conditional DNS Manager' -PassThru -ErrorAction Stop }
+ foreach ($r in $desired) { $created += Add-DnsClientNrptRule -Namespace ([string[]]$r.namespace) -NameServers ([string[]]($r.resolver -split '[,\s]+' | Where-Object { $_ })) -Comment $marker -DisplayName 'Conditional DNS Manager' -PassThru -ErrorAction Stop }
  Clear-DnsClientCache -ErrorAction Stop
 } catch {
  $problem = $_.Exception.Message
